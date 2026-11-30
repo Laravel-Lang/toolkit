@@ -6,18 +6,21 @@ namespace LaravelLang\Toolkit\Commands;
 
 use Illuminate\Filesystem\Filesystem as BaseFilesystem;
 use Illuminate\Support\Collection;
+use LaravelLang\Exceptions\InvalidTranslationFileContentException;
 use LaravelLang\Filesystem\Filesystem;
 use LaravelLang\Filesystem\Processors\JsonProcessor;
 use LaravelLang\Filesystem\Processors\PhpProcessor;
 use LaravelLang\LocaleList\Locale;
+use RuntimeException;
 use Symfony\Component\Console\Attribute\Argument;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Attribute\Option;
 use Symfony\Component\Console\Command\Command;
-use Symfony\Component\Console\Input\InputInterface;
+use Symfony\Component\Console\Formatter\OutputFormatter;
+use Symfony\Component\Console\Output\ConsoleOutputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
+use Throwable;
 
-use function array_merge;
 use function array_replace;
 use function array_values;
 use function is_int;
@@ -41,17 +44,16 @@ final class MigrateLocalesCommand
 {
     protected Filesystem $filesystem;
 
-    public function __construct()
+    public function __construct(protected BaseFilesystem $baseFilesystem = new BaseFilesystem)
     {
         $this->filesystem = new Filesystem(
-            filesystem   : $filesystem = new BaseFilesystem,
-            jsonProcessor: new JsonProcessor($filesystem),
-            phpProcessor : new PhpProcessor($filesystem),
+            filesystem   : $baseFilesystem,
+            jsonProcessor: new JsonProcessor($baseFilesystem),
+            phpProcessor : new PhpProcessor($baseFilesystem),
         );
     }
 
     public function __invoke(
-        InputInterface $input,
         OutputInterface $output,
         #[Argument('Legacy project directory with `source/` and `locales/`')]
         string $project,
@@ -60,71 +62,104 @@ final class MigrateLocalesCommand
     ): int {
         $target ??= rtrim($project, '/\\') . '/locales';
 
-        $this->excludes($project . '/locales', $target);
+        $staged = [];
 
-        $this->migrateJson($project . '/locales', $target);
-        $this->migratePhp($project, $target);
+        try {
+            $keys      = $this->phpSourceKeys($project);
+            $writes    = [];
+            $originals = [];
+
+            foreach (Locale::values() as $locale) {
+                $legacy      = "$project/locales/$locale";
+                $destination = "$target/$locale";
+
+                $this->planSettings($legacy, $destination, $writes, $originals);
+                $this->planDictionary($legacy, "$destination/default.json", '', $keys, $writes, $originals);
+                $this->planDictionary($legacy, "$destination/inline.json", '-inline', $keys, $writes, $originals);
+            }
+
+            foreach ($writes as $path => $content) {
+                $directory = dirname($path);
+
+                if (! is_dir($directory) && (file_exists($directory) || (! $this->baseFilesystem->makeDirectory($directory, 0o755, true, true) && ! is_dir($directory)))) {
+                    throw new RuntimeException("Unable to create migration directory: $directory.");
+                }
+
+                $file = $directory . '/.mona-' . bin2hex(random_bytes(16));
+
+                if (($handle = @fopen($file, 'xb')) === false) {
+                    throw new RuntimeException("Unable to stage migrated file: $path.");
+                }
+
+                fclose($handle);
+                $staged[$path] = $file;
+
+                if ($this->baseFilesystem->put($file, $content) !== strlen($content)) {
+                    throw new RuntimeException("Unable to write the complete migrated file: $path.");
+                }
+            }
+
+            foreach ($staged as $path => $file) {
+                if (! $this->baseFilesystem->move($file, $path)) {
+                    throw new RuntimeException("Unable to publish migrated file: $path.");
+                }
+
+                unset($staged[$path]);
+            }
+
+            foreach ($originals as $path) {
+                if (! $this->baseFilesystem->delete($path)) {
+                    throw new RuntimeException("Unable to remove migrated legacy file: $path.");
+                }
+            }
+        } catch (Throwable $exception) {
+            $errors = $output instanceof ConsoleOutputInterface ? $output->getErrorOutput() : $output;
+            $errors->writeln('<error>' . OutputFormatter::escape($exception->getMessage()) . '</error>');
+
+            return Command::FAILURE;
+        } finally {
+            foreach ($staged as $file) {
+                $this->baseFilesystem->delete($file);
+            }
+        }
 
         return Command::SUCCESS;
     }
 
-    protected function excludes(string $source, string $target): void
+    /**
+     * @param  array<string, string>  $writes
+     * @param  list<string>  $originals
+     */
+    protected function planSettings(string $legacy, string $destination, array &$writes, array &$originals): void
     {
-        foreach (Locale::values() as $locale) {
-            $sourcePath = $source . '/' . $locale . '/_excludes.json';
-            $targetPath = $target . '/' . $locale . '/_settings.json';
+        $source   = "$legacy/_excludes.json";
+        $target   = "$destination/_settings.json";
+        $incoming = $this->filesystem->read($source);
 
-            $sourceData = $this->filesystem->read($sourcePath);
-
-            if ($sourceData === []) {
-                continue;
-            }
-
-            $targetData = $this->filesystem->read($targetPath, 'excludes');
-            $data       = array_values(array_merge($targetData, $sourceData));
-
-            ksort($data);
-
-            $this->filesystem->store($targetPath, $this->encode(['excludes' => $data]));
-            $this->filesystem->ensureDelete($sourcePath);
+        if ($incoming === []) {
+            return;
         }
+
+        $settings = $this->filesystem->read($target);
+        $excludes = $settings['excludes'] ?? [];
+
+        if (! is_array($excludes)) {
+            throw InvalidTranslationFileContentException::expectedArrayForKey($target, 'excludes');
+        }
+
+        foreach ($incoming as $value) {
+            if (! in_array($value, $excludes, true)) {
+                $excludes[] = $value;
+            }
+        }
+
+        $settings['excludes'] = array_values($excludes);
+        $writes[$target]      = $this->encode($settings);
+        $originals[]          = $source;
     }
 
-    protected function migrateJson(string $source, string $target): void
-    {
-        foreach (Locale::values() as $locale) {
-            $sourceDefaultPath = $source . '/' . $locale . '/json.json';
-            $sourceInlinePath  = $source . '/' . $locale . '/json-inline.json';
-
-            $targetDefaultPath = $target . '/' . $locale . '/default.json';
-            $targetInlinePath  = $target . '/' . $locale . '/inline.json';
-
-            $sourceDataDefault = $this->filesystem->read($sourceDefaultPath);
-            $sourceDataInline  = $this->filesystem->read($sourceInlinePath);
-
-            $targetDataDefault = $this->filesystem->read($targetDefaultPath);
-            $targetDataInline  = $this->filesystem->read($targetInlinePath);
-
-            $dataDefault = array_replace($targetDataDefault, $sourceDataDefault);
-            $dataInline  = array_replace($targetDataInline, $sourceDataInline);
-
-            ksort($dataDefault);
-            ksort($dataInline);
-
-            if ($dataDefault !== []) {
-                $this->filesystem->store($targetDefaultPath, $this->encode($dataDefault));
-            }
-
-            if ($dataInline !== []) {
-                $this->filesystem->store($targetInlinePath, $this->encode($dataInline));
-            }
-
-            $this->filesystem->ensureDelete($sourceDefaultPath);
-            $this->filesystem->ensureDelete($sourceInlinePath);
-        }
-    }
-
-    protected function migratePhp(string $source, string $target): void
+    /** @return array<array-key, mixed> */
+    protected function phpSourceKeys(string $source): array
     {
         $sourceData = [];
 
@@ -137,43 +172,52 @@ final class MigrateLocalesCommand
 
             $normalized = (new Collection($data))
                 ->dot()
-                ->filter()
                 ->forget('custom.attribute-name.rule-name')
                 ->all();
 
             $sourceData = array_replace($sourceData, $normalized);
         }
 
-        foreach (Locale::values() as $locale) {
-            $sourceDefaultPath = $source . '/locales/' . $locale . '/php.json';
-            $sourceInlinePath  = $source . '/locales/' . $locale . '/php-inline.json';
-
-            $targetDefaultPath = $target . '/' . $locale . '/default.json';
-            $targetInlinePath  = $target . '/' . $locale . '/inline.json';
-
-            $this->processPhp($sourceDefaultPath, $targetDefaultPath, $sourceData);
-            $this->processPhp($sourceInlinePath, $targetInlinePath, $sourceData);
-        }
+        return $sourceData;
     }
 
-    /** @param array<array-key, mixed> $keys */
-    protected function processPhp(string $sourcePath, string $targetPath, array $keys): void
-    {
-        $sourceData = $this->filesystem->read($sourcePath);
-        $targetData = $this->filesystem->read($targetPath);
+    /**
+     * @param  array<array-key, mixed>  $keys
+     * @param  array<string, string>  $writes
+     * @param  list<string>  $originals
+     */
+    protected function planDictionary(
+        string $legacy,
+        string $target,
+        string $suffix,
+        array $keys,
+        array &$writes,
+        array &$originals,
+    ): void {
+        $json     = "$legacy/json$suffix.json";
+        $php      = "$legacy/php$suffix.json";
+        $jsonData = $this->filesystem->read($json);
+        $phpData  = $this->combine($keys, $this->filesystem->read($php));
 
-        $combinedData = $this->combine($keys, $sourceData);
-
-        if ($combinedData === []) {
+        if ($jsonData === [] && $phpData === [] && ! is_file($json)) {
             return;
         }
 
-        $data = array_replace($targetData, $combinedData);
-
+        $data = array_replace($this->filesystem->read($target), $jsonData, $phpData);
         ksort($data);
 
-        $this->filesystem->store($targetPath, $this->encode($data));
-        $this->filesystem->ensureDelete($sourcePath);
+        if ($data !== []) {
+            $writes[$target] = $this->encode($data);
+        }
+
+        // Keep the higher-precedence PHP input if removing the JSON input fails.
+        if (is_file($json)) {
+            $originals[] = $json;
+        }
+
+        if ($phpData !== []) {
+            $originals[] = $php;
+        }
     }
 
     /**
@@ -188,7 +232,7 @@ final class MigrateLocalesCommand
         foreach ($target as $key => $value) {
             $newKey = $source[$key] ?? null;
 
-            if (! $newKey || (! is_int($newKey) && ! is_string($newKey))) {
+            if ($newKey === '' || (! is_int($newKey) && ! is_string($newKey))) {
                 continue;
             }
 

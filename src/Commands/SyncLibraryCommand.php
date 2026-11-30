@@ -29,7 +29,13 @@ final class SyncLibraryCommand extends SyncCommand
 
                 $clean = Arr::only($content, $source);
 
-                $this->store($file->getPathname(), $clean);
+                $path = $file->getPathname();
+
+                if ($clean === []) {
+                    $this->langFs->store($path, '{}' . PHP_EOL);
+                } else {
+                    $this->store($path, $clean);
+                }
             }
         }
 

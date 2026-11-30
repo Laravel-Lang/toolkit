@@ -12,11 +12,10 @@ use LaravelLang\Exceptions\SourcePathException;
 use LaravelLang\Exceptions\SourcePublicationException;
 use LaravelLang\Exceptions\TranslationDirectoryNotFoundException;
 use LaravelLang\Exceptions\TranslationFileException;
+use LaravelLang\Toolkit\Services\DirectoryGuardService;
 use LaravelLang\Toolkit\Services\TranslationFilesService;
 use LaravelLang\Toolkit\Services\TranslationKeysService;
-use RecursiveDirectoryIterator;
-use RecursiveIteratorIterator;
-use SplFileInfo;
+use RuntimeException;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Attribute\Option;
 use Symfony\Component\Console\Command\Command;
@@ -28,6 +27,12 @@ use ZipArchive;
 #[AsCommand(name: 'download')]
 final class DownloadCommand
 {
+    private const int MaxDownloadBytes  = 64  * 1024 * 1024;
+    private const int MaxExpandedBytes  = 256 * 1024 * 1024;
+    private const int MaxEntryBytes     = 16  * 1024 * 1024;
+    private const int MaxEntries        = 25000;
+    private const string StateDirectory = '.laravel-lang-download';
+
     public function __construct(
         protected Filesystem $filesystem = new Filesystem,
         protected Factory $http = new Factory,
@@ -46,6 +51,8 @@ final class DownloadCommand
         array $paths = [],
         #[Option('Copy translations without discovering keys')]
         bool $onlyCopy = false,
+        #[Option('Expected SHA-256 of the archive, required to copy PHP files')]
+        ?string $sha256 = null,
     ): int {
         if ($url === null || trim($url) === '') {
             $output->writeln('<error>URL option cannot be empty!</error>');
@@ -59,8 +66,9 @@ final class DownloadCommand
             return Command::FAILURE;
         }
 
-        $temporary = null;
-        $completed = false;
+        $lock      = null;
+        $workspace = null;
+        $staged    = null;
 
         try {
             if (
@@ -75,32 +83,37 @@ final class DownloadCommand
                 throw DownloadArchiveException::zipExtensionRequired();
             }
 
+            if ($sha256 !== null && ! preg_match('/\A[0-9a-f]{64}\z/i', $sha256)) {
+                throw SourceDownloadException::invalidChecksum();
+            }
+
             $paths  = array_map($this->relativePath(...), $paths);
             $target = $this->targetPath($directory);
-            $temporary
-                = rtrim(str_replace('\\', '/', sys_get_temp_dir()), '/') . '/laravel-lang-toolkit-' . bin2hex(
-                    random_bytes(8)
-                );
-            $archive  = $temporary . '/repository.zip';
-            $unpacked = $temporary . '/repository';
-            $staged   = $temporary . '/result';
+            $this->filesystem->ensureDirectoryExists(dirname($target));
+            $state = $this->directoryPath(dirname($target), self::StateDirectory . '/' . basename($target));
+            $this->filesystem->ensureDirectoryExists($state, 0o700);
+            DirectoryGuardService::checkEntry($state);
+            $lock = $this->lock($state . '/lock', $target);
+
+            $this->recover($state, $target);
+
+            $workspace = $state . '/work';
+            $archive   = $workspace . '/repository.zip';
+            $unpacked  = $workspace . '/repository';
+            $staged    = $state . '/result';
 
             $this->filesystem->ensureDirectoryExists($unpacked);
 
             $output->writeln('Downloading repository...');
+            $this->download($url, $archive);
 
-            $response = $this->http->connectTimeout(15)->timeout(120)
-                ->withOptions(['allow_redirects' => ['protocols' => ['http', 'https']]])
-                ->sink($archive)->get($url);
-
-            if ($exception = $response->toException()) {
-                throw SourceDownloadException::requestFailed($exception);
+            if ($sha256 !== null && (! is_string($actual = hash_file('sha256', $archive)) || ! hash_equals(strtolower($sha256), $actual))) {
+                throw SourceDownloadException::checksumMismatch();
             }
-
             $repository = $this->unpack($archive, $unpacked);
 
             if ($this->filesystem->isDirectory($target)) {
-                $this->checkLinks($target);
+                DirectoryGuardService::checkTree($target);
 
                 if (! $this->filesystem->copyDirectory($target, $staged)) {
                     throw SourcePublicationException::preparationFailed();
@@ -128,6 +141,10 @@ final class DownloadCommand
                     $destination = $staged . '/' . $file->getFilename();
 
                     if (strtolower($file->getExtension()) === 'php') {
+                        if ($sha256 === null) {
+                            throw SourceDownloadException::phpChecksumRequired();
+                        }
+
                         if (! $this->filesystem->copy($file->getPathname(), $destination)) {
                             throw TranslationFileException::unableToCopy($file->getPathname());
                         }
@@ -142,10 +159,7 @@ final class DownloadCommand
                 }
             }
 
-            $this->filesystem->ensureDirectoryExists(dirname($target));
-            $this->publish($staged, $target, $temporary . '/previous');
-
-            $completed = true;
+            $this->publish($staged, $target, $state . '/previous');
 
             $output->writeln('<info>Source files updated: ' . OutputFormatter::escape($target) . '</info>');
         } catch (Throwable $exception) {
@@ -153,13 +167,86 @@ final class DownloadCommand
 
             return Command::FAILURE;
         } finally {
-            // Keep the last good snapshot if rollback itself could not restore it.
-            if ($temporary !== null && ($completed || ! $this->filesystem->exists($temporary . '/previous'))) {
-                $this->filesystem->deleteDirectory($temporary);
+            if ($lock !== null) {
+                try {
+                    foreach ([$workspace, $staged] as $path) {
+                        if ($path !== null && $this->filesystem->isDirectory($path)) {
+                            if (! $this->filesystem->deleteDirectory($path)) {
+                                $output->writeln('<comment>Unable to clean download workspace ' . OutputFormatter::escape($path) . '.</comment>');
+                            }
+                        }
+                    }
+                } finally {
+                    fclose($lock);
+                }
             }
         }
 
         return Command::SUCCESS;
+    }
+
+    protected function download(string $url, string $archive): void
+    {
+        $deadline = hrtime(true) + 120_000_000_000;
+        $response = $this->http->connectTimeout(15)->timeout(120)->withOptions([
+            'allow_redirects' => ['protocols' => ['http', 'https']],
+            'stream'          => true,
+            'decode_content'  => false,
+            'read_timeout'    => 15,
+        ])->get($url);
+        $body = $response->toPsrResponse()->getBody();
+
+        try {
+            if ($exception = $response->toException()) {
+                throw SourceDownloadException::requestFailed($exception);
+            }
+
+            $length = $response->header('Content-Length');
+
+            if ((is_numeric($length) && (float) $length > self::MaxDownloadBytes)
+                || ($body->getSize() ?? 0) > self::MaxDownloadBytes) {
+                throw SourceDownloadException::sizeLimitExceeded(self::MaxDownloadBytes);
+            }
+
+            if (($file = @fopen($archive, 'xb')) === false) {
+                throw new RuntimeException('Unable to open the archive file for writing.');
+            }
+
+            try {
+                $remaining = self::MaxDownloadBytes;
+
+                while (true) {
+                    if (hrtime(true) > $deadline) {
+                        throw new RuntimeException('The archive download timed out.');
+                    }
+
+                    $chunk = $body->read(min(65536, $remaining + 1));
+                    $size  = strlen($chunk);
+
+                    if ($chunk === '') {
+                        if (! $body->eof()) {
+                            throw new RuntimeException('The archive download stopped before the end of the response.');
+                        }
+
+                        break;
+                    }
+
+                    if ($size > $remaining) {
+                        throw SourceDownloadException::sizeLimitExceeded(self::MaxDownloadBytes);
+                    }
+
+                    if (fwrite($file, $chunk) !== $size) {
+                        throw new RuntimeException('Unable to write the complete downloaded archive.');
+                    }
+
+                    $remaining -= $size;
+                }
+            } finally {
+                fclose($file);
+            }
+        } finally {
+            $body->close();
+        }
     }
 
     protected function targetPath(string $directory): string
@@ -181,7 +268,13 @@ final class DownloadCommand
                 ?? throw SourcePathException::destinationNormalizationFailed();
         }
 
-        return $this->directoryPath($root, $this->relativePath($directory));
+        $relative = $this->relativePath($directory);
+
+        if (in_array(self::StateDirectory, explode('/', strtolower($relative)), true)) {
+            throw SourcePathException::unsafeRelativePath($relative);
+        }
+
+        return $this->directoryPath($root, $relative);
     }
 
     protected function relativePath(string $value): string
@@ -207,7 +300,7 @@ final class DownloadCommand
 
     protected function directoryPath(string $root, string $relative): string
     {
-        $path = rtrim(str_replace('\\', '/', $root), '/');
+        $path = rtrim(str_replace('\\', '/', realpath($root) ?: $root), '/');
 
         foreach (explode('/', $relative) as $segment) {
             $path .= '/' . $segment;
@@ -216,16 +309,10 @@ final class DownloadCommand
                 throw SourcePathException::unexpectedDirectory($path);
             }
 
-            if (($resolved = realpath($path)) !== false) {
-                $base = rtrim(str_replace('\\', '/', $root), '/') . '/';
-                $real = str_replace('\\', '/', $resolved) . '/';
+            if (($actual = realpath($path)) !== false) {
+                $resolved = str_replace('\\', '/', $actual);
 
-                if (PHP_OS_FAMILY === 'Windows') {
-                    $base = strtolower($base);
-                    $real = strtolower($real);
-                }
-
-                if (! str_starts_with($real, $base)) {
+                if (PHP_OS_FAMILY === 'Windows' ? strcasecmp($resolved, $path) !== 0 : $resolved !== $path) {
                     throw SourcePathException::outsideProjectRoot($path);
                 }
             }
@@ -247,14 +334,27 @@ final class DownloadCommand
                 throw DownloadArchiveException::emptyArchive();
             }
 
-            for ($index = 0; $index < $zip->numFiles; $index++) {
-                $name = $zip->getNameIndex($index);
+            if ($zip->numFiles > self::MaxEntries) {
+                throw DownloadArchiveException::limitsExceeded();
+            }
 
-                if ($name === false || str_contains($name, '\\')) {
+            $remaining = self::MaxExpandedBytes;
+            $entries   = [];
+
+            for ($index = 0; $index < $zip->numFiles; $index++) {
+                $entry = $zip->statIndex($index);
+
+                if ($entry === false || str_contains($name = $entry['name'], '\\')) {
                     throw DownloadArchiveException::invalidEntryPath();
                 }
 
-                $this->relativePath($name);
+                $path      = $this->relativePath($name);
+                $directory = str_ends_with($name, '/');
+                $size      = $entry['size'];
+
+                if ($size < 0 || $size > self::MaxEntryBytes || $size > $remaining || ($directory && $size !== 0)) {
+                    throw DownloadArchiveException::limitsExceeded();
+                }
 
                 if ($zip->getExternalAttributesIndex($index, $system, $attributes)) {
                     if (! is_int($attributes)) {
@@ -265,10 +365,46 @@ final class DownloadCommand
                         throw DownloadArchiveException::symbolicLink($name);
                     }
                 }
+
+                $entries[] = [$path, $directory, $size, $entry['crc']];
+                $remaining -= $size;
             }
 
-            if (! $zip->extractTo($destination)) {
-                throw DownloadArchiveException::extractionFailed();
+            foreach ($entries as $index => [$path, $directory, $size, $crc]) {
+                $path = $destination . '/' . $path;
+
+                if ($directory) {
+                    if (! $this->filesystem->isDirectory($path) && ! @mkdir($path, 0o755, true)) {
+                        throw DownloadArchiveException::extractionFailed();
+                    }
+
+                    continue;
+                }
+
+                $parent = dirname($path);
+
+                if (! $this->filesystem->isDirectory($parent) && ! @mkdir($parent, 0o755, true)) {
+                    throw DownloadArchiveException::extractionFailed();
+                }
+
+                $contents = $zip->getFromIndex($index, $size + 1);
+
+                if (
+                    $contents === false
+                    || strlen($contents) !== $size
+                    || crc32($contents)  !== $crc
+                    || ($output = @fopen($path, 'xb')) === false
+                ) {
+                    throw DownloadArchiveException::extractionFailed();
+                }
+
+                try {
+                    if (fwrite($output, $contents) !== $size) {
+                        throw DownloadArchiveException::extractionFailed();
+                    }
+                } finally {
+                    fclose($output);
+                }
             }
         } finally {
             $zip->close();
@@ -281,79 +417,88 @@ final class DownloadCommand
             : $destination;
     }
 
-    protected function checkLinks(string $directory): void
+    /** @return resource */
+    protected function lock(string $path, string $target)
     {
-        $files = new RecursiveIteratorIterator(
-            new RecursiveDirectoryIterator($directory, RecursiveDirectoryIterator::SKIP_DOTS),
-            RecursiveIteratorIterator::SELF_FIRST,
-        );
+        if (is_link($path) || (file_exists($path) && ! is_file($path)) || ($handle = @fopen($path, 'c+b')) === false) {
+            throw SourcePublicationException::lockUnavailable($target);
+        }
 
-        foreach ($files as $file) {
-            if (! $file instanceof SplFileInfo) {
-                throw SourcePathException::inspectionFailed($directory);
+        if (! flock($handle, LOCK_EX | LOCK_NB)) {
+            fclose($handle);
+
+            throw SourcePublicationException::lockUnavailable($target);
+        }
+
+        return $handle;
+    }
+
+    protected function recover(string $state, string $target): void
+    {
+        $backup = $state . '/previous';
+
+        foreach ([$backup, $state . '/result', $state . '/work'] as $path) {
+            if (is_link($path) || ($this->filesystem->exists($path) && ! $this->filesystem->isDirectory($path))) {
+                throw SourcePathException::unexpectedDirectory($path);
             }
 
-            if ($file->isLink()) {
-                throw SourcePathException::symbolicLink($file->getPathname());
+            if (! $this->filesystem->isDirectory($path)) {
+                continue;
+            }
+
+            DirectoryGuardService::checkTree($path);
+
+            if ($path === $backup && ! $this->filesystem->exists($target)) {
+                $this->restore($backup, $target, SourcePublicationException::publicationFailed());
+
+                continue;
+            }
+
+            if (! $this->filesystem->deleteDirectory($path)) {
+                throw SourcePublicationException::cleanupFailed($path);
             }
         }
     }
 
     protected function publish(string $staged, string $target, string $backup): void
     {
-        $exists = $this->filesystem->isDirectory($target);
+        $hadTarget = $this->filesystem->isDirectory($target);
 
-        if ($exists) {
+        if ($hadTarget) {
             try {
-                if (! $this->filesystem->copyDirectory($target, $backup)) {
+                if (! $this->filesystem->moveDirectory($target, $backup)) {
                     throw SourcePublicationException::backupFailed();
                 }
             } catch (Throwable $exception) {
-                $this->filesystem->deleteDirectory($backup);
-
                 throw SourcePublicationException::fromBackupFailure($exception);
             }
         }
 
-        $created = [];
-
-        foreach ($this->filesystem->allFiles($staged, true) as $file) {
-            $destination = $target . '/' . $file->getRelativePathname();
-
-            if (! $this->filesystem->exists($destination)) {
-                $created[] = $destination;
-            }
-        }
-
         try {
-            if (! $this->filesystem->copyDirectory($staged, $target)) {
+            if (! $this->filesystem->moveDirectory($staged, $target)) {
                 throw SourcePublicationException::publicationFailed();
             }
         } catch (Throwable $exception) {
-            try {
-                if ($exists && ! $this->filesystem->copyDirectory($backup, $target)) {
-                    throw SourcePublicationException::backupRestoreFailed($exception);
-                }
-
-                foreach ($created as $file) {
-                    if ($this->filesystem->exists($file) && ! $this->filesystem->delete($file)) {
-                        throw SourcePublicationException::incompleteFileRemovalFailed($file, $exception);
-                    }
-                }
-
-                if (
-                    ! $exists && $this->filesystem->isDirectory($target)
-                              && $this->filesystem->isEmptyDirectory($target)
-                ) {
-                    rmdir($target);
-                }
-            } catch (Throwable $restoreException) {
-                throw SourcePublicationException::restoreFailed($target, $exists ? $backup : null, $restoreException);
+            if ($hadTarget) {
+                $this->restore($backup, $target, $exception);
             }
 
-            $this->filesystem->deleteDirectory($backup);
-
             throw SourcePublicationException::publicationFailedAfterRollback($exception);
+        }
+
+        if ($hadTarget && ! $this->filesystem->deleteDirectory($backup)) {
+            throw SourcePublicationException::cleanupFailed($backup);
+        }
+    }
+
+    protected function restore(string $backup, string $target, Throwable $cause): void
+    {
+        try {
+            if (! $this->filesystem->moveDirectory($backup, $target)) {
+                throw SourcePublicationException::backupRestoreFailed($cause);
+            }
+        } catch (Throwable $exception) {
+            throw SourcePublicationException::restoreFailed($target, $backup, $exception);
         }
     }
 }

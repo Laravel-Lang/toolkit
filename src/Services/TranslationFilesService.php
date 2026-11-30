@@ -56,7 +56,7 @@ class TranslationFilesService
                 default => throw TranslationFileException::unsupportedMergeFormat(),
             };
 
-            if ($this->filesystem->put($path, $content) === false) {
+            if ($this->filesystem->put($path, $content) !== strlen($content)) {
                 throw TranslationFileException::writeFailed();
             }
         } catch (Throwable $exception) {

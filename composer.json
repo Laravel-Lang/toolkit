@@ -32,7 +32,7 @@
         "symfony/console": "^7.4 || ^8.1",
         "symfony/finder": "^7.4 || ^8.1"
     },
-    "minimum-stability": "stable",
+    "minimum-stability": "dev",
     "prefer-stable": true,
     "config": {
         "policy": {
@@ -48,7 +48,7 @@
     },
     "extra": {
         "branch-alias": {
-            "dev-main": "20.0.x-dev"
+            "dev-main": "20.999"
         }
     }
 }

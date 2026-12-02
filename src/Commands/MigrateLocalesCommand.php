@@ -36,6 +36,7 @@ use function rtrim;
         Reads source/ and locales/ from one legacy project and keeps files in source/.
         Writes default.json, inline.json, and _settings.json into locale subdirectories of the target.
         When a phrase already exists in the target dictionary, the migrated translation takes precedence.
+        Stops before writing or deleting files if PHP sources assign different phrases to the same key.
         Deletes migrated legacy dictionaries and exclusion files, including when a separate target is used.
         HELP,
     usages     : ['path/to/project --target=path/to/new/locales'],
@@ -161,21 +162,32 @@ final class MigrateLocalesCommand
     /** @return array<array-key, mixed> */
     protected function phpSourceKeys(string $source): array
     {
-        $sourceData = [];
+        $sourceData  = [];
+        $sourceFiles = [];
 
         foreach ($this->filesystem->files($source . '/source') as $file) {
             if ($this->filesystem->isJson($file->getFilename())) {
                 continue;
             }
 
-            $data = $this->filesystem->read($file->getPathname());
+            $path = $file->getPathname();
+            $data = $this->filesystem->read($path);
 
             $normalized = (new Collection($data))
                 ->dot()
                 ->forget('custom.attribute-name.rule-name')
                 ->all();
 
-            $sourceData = array_replace($sourceData, $normalized);
+            foreach ($normalized as $key => $value) {
+                $phrase = is_int($value) ? (string) $value : $value;
+
+                if (isset($sourceFiles[$key]) && $sourceData[$key] !== $phrase) {
+                    throw new RuntimeException("Conflicting PHP source phrases for key \"$key\" in \"{$sourceFiles[$key]}\" and \"$path\".");
+                }
+
+                $sourceData[$key]  = $phrase;
+                $sourceFiles[$key] = $path;
+            }
         }
 
         return $sourceData;

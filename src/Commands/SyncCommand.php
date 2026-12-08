@@ -26,6 +26,7 @@ abstract class SyncCommand
             filesystem   : $this->filesystem,
             jsonProcessor: new JsonProcessor($this->filesystem),
             phpProcessor : new PhpProcessor($this->filesystem),
+            paths        : null,
         );
     }
 

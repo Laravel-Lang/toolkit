@@ -51,6 +51,7 @@ final class MigrateLocalesCommand
             filesystem   : $baseFilesystem,
             jsonProcessor: new JsonProcessor($baseFilesystem),
             phpProcessor : new PhpProcessor($baseFilesystem),
+            paths        : null,
         );
     }
 

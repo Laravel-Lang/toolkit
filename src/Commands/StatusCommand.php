@@ -47,9 +47,14 @@ final class StatusCommand
         $globalExcludes = $this->excludes($path . '/_settings.json');
 
         foreach ($this->filesystem->directories($path) as $dir) {
-            $excludes = array_merge($globalExcludes, $this->excludes($dir . '/_settings.json'));
-            $result   = $this->process($dir, $excludes);
-            $report   = $outputDir === null ? $dir . '/_status.json' : $outputDir . '/' . basename($dir) . '.json';
+            $locale = basename($dir);
+            $report = $outputDir === null ? $dir . '/_status.json' : $outputDir . '/' . $locale . '.json';
+            $result = [];
+
+            if ($locale !== 'en') {
+                $excludes = array_merge($globalExcludes, $this->excludes($dir . '/_settings.json'));
+                $result   = $this->process($dir, $excludes);
+            }
 
             $this->store($report, $result);
         }
